@@ -119,6 +119,7 @@ class RandomCrop(BaseImagePreprocessingLayer):
                 ),
                 "int32",
             )
+            crop_height, crop_width = self.height, self.width
         else:
             crop_height = int(float(input_width * self.height) / self.width)
             crop_height = max(min(input_height, crop_height), 1)
@@ -126,8 +127,18 @@ class RandomCrop(BaseImagePreprocessingLayer):
             crop_width = max(min(input_width, crop_width), 1)
             h_start = int(float(input_height - crop_height) / 2)
             w_start = int(float(input_width - crop_width) / 2)
+            # The part of the image that `_random_crop` keeps. If it is smaller
+            # than the target size, it is resized to the target size.
+            crop_height = min(self.height, input_height - h_start)
+            crop_width = min(self.width, input_width - w_start)
 
-        return h_start, w_start
+        return {
+            "h_start": h_start,
+            "w_start": w_start,
+            "crop_height": crop_height,
+            "crop_width": crop_width,
+            "input_shape": input_shape,
+        }
 
     def transform_images(self, images, transformation, training=True):
         if training:
@@ -141,7 +152,8 @@ class RandomCrop(BaseImagePreprocessingLayer):
         return images
 
     def _random_crop(self, images, transformation, interpolation="bilinear"):
-        crop_box_hstart, crop_box_wstart = transformation
+        crop_box_hstart = transformation["h_start"]
+        crop_box_wstart = transformation["w_start"]
         crop_height = self.height
         crop_width = self.width
 
@@ -216,7 +228,7 @@ class RandomCrop(BaseImagePreprocessingLayer):
         """
 
         if training:
-            h_start, w_start = transformation
+            input_shape = transformation["input_shape"]
             if not self.backend.ops.is_tensor(bounding_boxes["boxes"]):
                 bounding_boxes = densify_bounding_boxes(
                     bounding_boxes, backend=self.backend
@@ -227,25 +239,31 @@ class RandomCrop(BaseImagePreprocessingLayer):
                 boxes=boxes,
                 source=self.bounding_box_format,
                 target="xyxy",
-                height=self.height,
-                width=self.width,
+                height=input_shape[self.height_axis],
+                width=input_shape[self.width_axis],
             )
-            h_start = self.backend.ops.cast(h_start, boxes.dtype)
-            w_start = self.backend.ops.cast(w_start, boxes.dtype)
-            # Shift by the crop offsets and clip to the crop size so boxes
-            # stay within the cropped image. `boxes[..., i]` handles both
-            # batched (B, N, 4) and unbatched (N, 4) boxes.
+            h_start = self.backend.ops.cast(
+                transformation["h_start"], boxes.dtype
+            )
+            w_start = self.backend.ops.cast(
+                transformation["w_start"], boxes.dtype
+            )
+            h_scale = self.height / transformation["crop_height"]
+            w_scale = self.width / transformation["crop_width"]
+            # Shift by the crop offsets, scale like the image and clip to the
+            # crop size so boxes stay within the cropped image. `boxes[..., i]`
+            # handles both batched (B, N, 4) and unbatched (N, 4) boxes.
             x1 = self.backend.ops.numpy.clip(
-                boxes[..., 0] - w_start, 0, self.width
+                (boxes[..., 0] - w_start) * w_scale, 0, self.width
             )
             y1 = self.backend.ops.numpy.clip(
-                boxes[..., 1] - h_start, 0, self.height
+                (boxes[..., 1] - h_start) * h_scale, 0, self.height
             )
             x2 = self.backend.ops.numpy.clip(
-                boxes[..., 2] - w_start, 0, self.width
+                (boxes[..., 2] - w_start) * w_scale, 0, self.width
             )
             y2 = self.backend.ops.numpy.clip(
-                boxes[..., 3] - h_start, 0, self.height
+                (boxes[..., 3] - h_start) * h_scale, 0, self.height
             )
             boxes = self.backend.ops.numpy.stack([x1, y1, x2, y2], axis=-1)
 

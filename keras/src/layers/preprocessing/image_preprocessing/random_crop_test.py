@@ -169,6 +169,13 @@ class RandomCropTest(testing.TestCase):
         layer = layers.RandomCrop(
             2, 4, data_format="channels_last", bounding_box_format="xyxy"
         )
+        transformation = {
+            "h_start": 3,
+            "w_start": 1,
+            "crop_height": 2,
+            "crop_width": 4,
+            "input_shape": (8, 8, 3),
+        }
 
         # Unbatched boxes: shape (num_boxes, 4)
         bounding_boxes = {
@@ -176,7 +183,7 @@ class RandomCropTest(testing.TestCase):
             "labels": np.array([0]),
         }
         output = layer.transform_bounding_boxes(
-            bounding_boxes, (3, 1), training=True
+            bounding_boxes, transformation, training=True
         )
         # Crop starts at row 3 (h_start), column 1 (w_start).
         # x coordinates must shift by w_start, y coordinates by h_start.
@@ -190,7 +197,7 @@ class RandomCropTest(testing.TestCase):
             "labels": np.array([[0]]),
         }
         output = layer.transform_bounding_boxes(
-            bounding_boxes, (3, 1), training=True
+            bounding_boxes, transformation, training=True
         )
         expected_boxes = np.array([[[2.0, 1.0, 4.0, 2.0]]])
         self.assertAllClose(output["boxes"], expected_boxes)
@@ -200,6 +207,13 @@ class RandomCropTest(testing.TestCase):
         layer = layers.RandomCrop(
             2, 4, data_format="channels_last", bounding_box_format="xyxy"
         )
+        transformation = {
+            "h_start": 3,
+            "w_start": 1,
+            "crop_height": 2,
+            "crop_width": 4,
+            "input_shape": (8, 8, 3),
+        }
 
         # Unbatched boxes: shape (num_boxes, 4)
         bounding_boxes = {
@@ -207,7 +221,7 @@ class RandomCropTest(testing.TestCase):
             "labels": np.array([0]),
         }
         output = layer.transform_bounding_boxes(
-            bounding_boxes, (3, 1), training=True
+            bounding_boxes, transformation, training=True
         )
         # Box extends beyond the crop: it must be clipped to its size.
         # x2 = clip(8 - w_start, 0, 4) = 4 ; y2 = clip(8 - h_start, 0, 2) = 2
@@ -221,11 +235,108 @@ class RandomCropTest(testing.TestCase):
             "labels": np.array([[0]]),
         }
         output = layer.transform_bounding_boxes(
-            bounding_boxes, (3, 1), training=True
+            bounding_boxes, transformation, training=True
         )
         expected_boxes = np.array([[[0.0, 0.0, 4.0, 2.0]]])
         self.assertAllClose(output["boxes"], expected_boxes)
         self.assertAllClose(output["labels"], np.array([[0]]))
+
+    def test_bounding_boxes_follow_resized_images(self):
+        # When the image is smaller than the crop, `RandomCrop` resizes it.
+        # The boxes must be resized by the same factors.
+        data_format = config.image_data_format()
+
+        def apply(layer, height, width, boxes):
+            image_shape = (
+                (height, width, 3)
+                if data_format == "channels_last"
+                else (3, height, width)
+            )
+            output = layer(
+                {
+                    "images": np.zeros((1,) + image_shape, dtype="float32"),
+                    "bounding_boxes": {
+                        "boxes": np.array([boxes], dtype="float32"),
+                        "labels": np.zeros((1, len(boxes))),
+                    },
+                },
+                training=True,
+            )
+            return output["bounding_boxes"]["boxes"]
+
+        # Both sides are enlarged by 2.
+        layer = layers.RandomCrop(16, 16, bounding_box_format="xyxy")
+        self.assertAllClose(
+            apply(layer, 8, 8, [[1.0, 2.0, 3.0, 5.0]]),
+            [[[2.0, 4.0, 6.0, 10.0]]],
+        )
+
+        # Rows 3 to 7 are kept as they are, the 6 columns are enlarged to 12.
+        layer = layers.RandomCrop(4, 12, bounding_box_format="xyxy")
+        self.assertAllClose(
+            apply(layer, 8, 6, [[1.0, 4.0, 3.0, 6.0]]),
+            [[[2.0, 1.0, 6.0, 3.0]]],
+        )
+
+        # Relative boxes stay the same if the whole image is enlarged.
+        layer = layers.RandomCrop(16, 32, bounding_box_format="rel_xyxy")
+        boxes = [[0.125, 0.25, 0.375, 0.625]]
+        self.assertAllClose(apply(layer, 8, 16, boxes), [boxes])
+
+    def test_relative_bounding_boxes(self):
+        # Relative input boxes are fractions of the input image, relative
+        # output boxes are fractions of the crop.
+        input_shape = (1, 8, 10, 3)
+        transformation = {
+            "h_start": 3,
+            "w_start": 1,
+            "crop_height": 4,
+            "crop_width": 5,
+            "input_shape": input_shape,
+        }
+        layer = layers.RandomCrop(
+            4, 5, data_format="channels_last", bounding_box_format="rel_xyxy"
+        )
+        # In pixels: [2, 4, 5, 6] in the image, [1, 1, 4, 3] in the crop.
+        output = layer.transform_bounding_boxes(
+            {
+                "boxes": np.array([[[0.2, 0.5, 0.5, 0.75]]]),
+                "labels": np.array([[0]]),
+            },
+            transformation,
+            training=True,
+        )
+        self.assertAllClose(output["boxes"], [[[0.2, 0.25, 0.8, 0.75]]])
+
+        # The whole layer gives the same crop for both box formats.
+        images = np.random.random(input_shape).astype("float32")
+        boxes = np.array([[[2.0, 2.0, 7.0, 6.0]]], dtype="float32")
+        size = np.array([10, 8, 10, 8], dtype="float32")
+        outputs = {}
+        for box_format, given in (("xyxy", boxes), ("rel_xyxy", boxes / size)):
+            layer = layers.RandomCrop(
+                6,
+                7,
+                seed=1,
+                data_format="channels_last",
+                bounding_box_format=box_format,
+            )
+            output = layer(
+                {
+                    "images": images,
+                    "bounding_boxes": {
+                        "boxes": given,
+                        "labels": np.zeros((1, 1)),
+                    },
+                },
+                training=True,
+            )
+            outputs[box_format] = backend.ops.convert_to_numpy(
+                output["bounding_boxes"]["boxes"]
+            )
+        self.assertAllClose(
+            outputs["rel_xyxy"] * np.array([7, 6, 7, 6]), outputs["xyxy"]
+        )
 
     def test_segmentation_mask_preserves_dtype_and_classes(self):
         # Masks hold discrete class indices; the resize fallback must use
